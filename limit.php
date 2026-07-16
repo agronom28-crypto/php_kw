@@ -1,6 +1,6 @@
 <?php
 /**
- * Traffic Limiter v3.2
+ * Traffic Limiter v3.3
  * =====================================================================
  * ЧТО ДЕЛАЕТ ЭТОТ ФАЙЛ:
  * - При каждом открытии страницы считает посетителя
@@ -89,13 +89,12 @@ $clientIp = getClientIP($TRUST_PROXY);
 $now      = time();
 
 // Блокируем через отдельный lock-файл.
-// Это надёжнее чем flock на сам счётчик, 
-// потому что позволяет перезаписывать counter.json атомарно.
-$lockFp = @fopen($LOCK_FILE, 'c');
+// Режим 'a+' работает на всех хостингах, создаёт файл если нет.
+$lockFp = @fopen($LOCK_FILE, 'a+');
 if (!$lockFp || !flock($lockFp, LOCK_EX)) {
     if ($lockFp) fclose($lockFp);
-    http_response_code(503);
-    die('Service Temporarily Unavailable');
+    // Если блокировка не удалась — пропускаем без лога, не блокируем сайт
+    return;
 }
 
 // Читаем счётчик заново при каждом запросе
