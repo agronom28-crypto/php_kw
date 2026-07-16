@@ -1,24 +1,52 @@
 <?php
 /**
- * Traffic Limiter v2.2
+ * Traffic Limiter v3.0
+ * Настройки хранятся в config.json и меняются через dashboard.php
  */
 
-$LIMIT         = 100;
-$MODE          = 'hour'; /* minute - hour */
-$REDIRECT_URL  = 'http://7777777777.ru/'; // ссылка на лишний трафик
-$UNIQUE_IP     = true;
-$MAX_IPS_STORE = 50000;
-$TRUST_PROXY   = false;
-$ENABLE_LOG    = true;
+$BASE_DIR     = __DIR__;
+$CONFIG_FILE  = $BASE_DIR . '/config.json';
+$COUNTER_FILE = $BASE_DIR . '/counter.json';
+$LOG_FILE     = $BASE_DIR . '/traffic.log';
 
-$BASE_DIR      = __DIR__;
-$COUNTER_FILE  = $BASE_DIR . '/counter.json';
-$LOG_FILE      = $BASE_DIR . '/traffic.log';
+// --- Загрузка конфига ---
+$defaultConfig = [
+    'limit'        => 100,
+    'interval'     => 3600,
+    'redirect_url' => 'https://example.com/',
+    'unique_ip'    => true,
+    'enabled'      => true,
+    'trust_proxy'  => false,
+    'enable_log'   => true,
+];
 
-function limiterLog(string $text): void {
-    global $ENABLE_LOG, $LOG_FILE;
-    if (!$ENABLE_LOG) return;
-    @file_put_contents($LOG_FILE, date('Y-m-d H:i:s') . " | {$text}\n", FILE_APPEND | LOCK_EX);
+$config = $defaultConfig;
+if (file_exists($CONFIG_FILE)) {
+    $raw = @file_get_contents($CONFIG_FILE);
+    if ($raw !== false) {
+        $parsed = json_decode($raw, true);
+        if (is_array($parsed)) {
+            $config = array_merge($defaultConfig, $parsed);
+        }
+    }
+}
+
+// --- Если лимитер выключен ---
+if (!$config['enabled']) {
+    return;
+}
+
+$LIMIT        = (int)$config['limit'];
+$INTERVAL     = (int)$config['interval'];
+$REDIRECT_URL = (string)$config['redirect_url'];
+$UNIQUE_IP    = (bool)$config['unique_ip'];
+$TRUST_PROXY  = (bool)$config['trust_proxy'];
+$ENABLE_LOG   = (bool)$config['enable_log'];
+
+// --- Функции ---
+function limiterLog(string $text, string $logFile, bool $enabled): void {
+    if (!$enabled) return;
+    @file_put_contents($logFile, date('Y-m-d H:i:s') . " | {$text}\n", FILE_APPEND | LOCK_EX);
 }
 
 function getClientIP(bool $trustProxy): string {
@@ -35,35 +63,24 @@ function getClientIP(bool $trustProxy): string {
     return filter_var($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0', FILTER_VALIDATE_IP) ?: '0.0.0.0';
 }
 
-function atomicWriteJson(string $file, array $data): bool {
+function atomicWrite(string $file, array $data): bool {
     $tmp = $file . '.tmp.' . getmypid() . '.' . mt_rand();
-    try {
-        $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
-    } catch (\JsonException $e) {
-        limiterLog("ERROR json_encode: " . $e->getMessage());
-        return false;
-    }
+    $json = json_encode($data, JSON_UNESCAPED_UNICODE);
     if (@file_put_contents($tmp, $json, LOCK_EX) === false) { @unlink($tmp); return false; }
     if (!@rename($tmp, $file)) { @unlink($tmp); return false; }
     return true;
 }
 
-// --- ОСНОВНАЯ ЛОГИКА ---
+// --- Основная логика ---
+$clientIp = getClientIP($TRUST_PROXY);
+$now      = time();
 
-$clientIp      = getClientIP($TRUST_PROXY);
-$currentPeriod = ($MODE === 'hour') ? date('Y-m-d H') : date('Y-m-d H:i');
-
-// АТОМАРНОЕ СОЗДАНИЕ: open с O_CREAT эквивалент нет, используем touch+chmod
-// Но единственный надёжный способ без race — открыть c+ и принять что файл может быть пуст
-// Блокировка НАКЛАДЫВАЕТСЯ СРАЗУ ПОСЛЕ ОТКРЫТИЯ, чтение ТОЛЬКО ПОСЛЕ БЛОКИРОВКИ
 $fp = @fopen($COUNTER_FILE, 'c+');
 if (!$fp) {
-    // Файл не существует ИЛИ нет прав — создаём атомарно через file_put_contents
-    // и пробуем снова. Это безопасно: file_put_contents с LOCK_EX сериализует создание.
     @file_put_contents($COUNTER_FILE, '{}', LOCK_EX);
     $fp = @fopen($COUNTER_FILE, 'c+');
     if (!$fp) {
-        limiterLog("CRITICAL: Cannot open/create counter file");
+        limiterLog("CRITICAL: cannot open counter file", $LOG_FILE, $ENABLE_LOG);
         http_response_code(503);
         die('Service Temporarily Unavailable');
     }
@@ -71,80 +88,66 @@ if (!$fp) {
 
 if (!flock($fp, LOCK_EX)) {
     flock($fp, LOCK_UN); fclose($fp);
-    limiterLog("CRITICAL: Cannot acquire lock");
     http_response_code(503);
     die('Service Temporarily Unavailable');
 }
 
-// ОБЯЗАТЕЛЬНЫЙ rewind перед чтением (позиция после fopen c+ = 0, но после любых операций — нет)
 rewind($fp);
 $json = stream_get_contents($fp);
-
 $data = null;
-if (is_string($json) && $json !== '') {
-    try {
-        $decoded = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
-        if (is_array($decoded)) $data = $decoded;
-    } catch (\JsonException $e) {
-        limiterLog("WARNING: Corrupted JSON, resetting: " . $e->getMessage());
-    }
+if ($json) {
+    $decoded = json_decode($json, true);
+    if (is_array($decoded)) $data = $decoded;
 }
 
-// Инициализация / сброс периода
-// ВСЕГДА инициализируем ips как массив, даже если UNIQUE_IP=false сейчас
-// Это предотвращает ошибки при переключении режима внутри одного периода
-if ($data === null || ($data['period'] ?? '') !== $currentPeriod) {
-    if ($data !== null) {
-        limiterLog("NEW PERIOD: {$currentPeriod} | OLD COUNT={$data['count']} REDIRECTED={$data['redirected']}");
-    }
-    $data = [
-        'period'     => $currentPeriod,
-        'count'      => 0,
-        'redirected' => 0,
-        'ips'        => [], // Всегда есть, всегда массив
-    ];
+// Скользящее окно: удаляем записи старше интервала
+$windowStart = $now - $INTERVAL;
+
+if ($data === null) {
+    $data = ['hits' => [], 'ips' => [], 'count' => 0, 'redirected' => 0];
 }
 
-// Гарантируем, что ips — массив (защита от битых данных)
-if (!is_array($data['ips'] ?? null)) {
-    $data['ips'] = [];
+// Очищаем старые хиты
+$data['hits'] = array_values(array_filter($data['hits'] ?? [], fn($t) => $t > $windowStart));
+
+// Очищаем старые IP
+foreach (($data['ips'] ?? []) as $ip => $ts) {
+    if ($ts <= $windowStart) unset($data['ips'][$ip]);
 }
 
 // Подсчёт
 $shouldCount = true;
 
 if ($UNIQUE_IP) {
-    if (count($data['ips']) >= $MAX_IPS_STORE) { limiterLog("WARNING: IPs overflow ({$MAX_IPS_STORE}), fallback to count-all");
-        $data['count']++;
-    } elseif (!isset($data['ips'][$clientIp])) {
-        $data['ips'][$clientIp] = true;
-        $data['count']++;
-    } else {
+    if (isset($data['ips'][$clientIp])) {
         $shouldCount = false;
+    } else {
+        $data['ips'][$clientIp] = $now;
+        $data['hits'][] = $now;
     }
 } else {
-    // Режим "все запросы": просто инкремент, ips не трогаем
-    $data['count']++;
+    $data['hits'][] = $now;
 }
 
-// Проверка лимита
-if ($data['count'] >= $LIMIT) {
-    $data['redirected']++;
-    atomicWriteJson($COUNTER_FILE, $data);
-    flock($fp, LOCK_UN); fclose($fp);
+$currentCount = count($data['hits']);
 
-    limiterLog("REDIRECT | IP={$clientIp} | COUNT={$data['count']} | LIMIT={$LIMIT}");
+// Проверка лимита
+if ($shouldCount && $currentCount > $LIMIT) {
+    $data['redirected'] = ($data['redirected'] ?? 0) + 1;
+    atomicWrite($COUNTER_FILE, $data);
+    flock($fp, LOCK_UN); fclose($fp);
+    limiterLog("REDIRECT | IP={$clientIp} | COUNT={$currentCount} | LIMIT={$LIMIT}", $LOG_FILE, $ENABLE_LOG);
     while (ob_get_level()) ob_end_clean();
     header("Location: {$REDIRECT_URL}", true, 302);
     exit;
 }
 
-// Сохранение
-atomicWriteJson($COUNTER_FILE, $data);
+$data['count'] = $currentCount;
+atomicWrite($COUNTER_FILE, $data);
 flock($fp, LOCK_UN); fclose($fp);
 
-$action = $UNIQUE_IP
-    ? ($shouldCount ? "ALLOW (new)" : "ALLOW (repeat)")
-    : "ALLOW (hit #{$data['count']})";
-limiterLog("{$action} | IP={$clientIp} | COUNT={$data['count']}");
-
+if ($shouldCount) {
+    limiterLog("ALLOW | IP={$clientIp} | COUNT={$currentCount}", $LOG_FILE, $ENABLE_LOG);
+} else {
+    limiterLog("ALLOW (repeat IP) | IP={$clientIp} | COUNT={$currentCount}", $LOG_FILE, $ENABLE_LOG);
+}
