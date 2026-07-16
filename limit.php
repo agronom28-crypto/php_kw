@@ -1,6 +1,6 @@
 <?php
 /**
- * Traffic Limiter v3.1 Автор доработки Николаенко Сергей Валерьевич ТГ для связи @nsv_01 , телефон для оплаты СБП на яндекс банк 89057972562. Стоимость 3 тр.
+ * Traffic Limiter v3.1
  * =====================================================================
  * ЧТО ДЕЛАЕТ ЭТОТ ФАЙЛ:
  * - При каждом открытии страницы считает посетителя
@@ -69,7 +69,6 @@ if (file_exists($CONFIG_FILE)) {
     $raw = @file_get_contents($CONFIG_FILE);
     if ($raw !== false) {
         $parsed = json_decode($raw, true);
-        // Мержим со значениями по умолчанию на случай неполного конфига
         if (is_array($parsed)) {
             $config = array_merge($defaultConfig, $parsed);
         }
@@ -78,43 +77,31 @@ if (file_exists($CONFIG_FILE)) {
 
 // Если лимитер выключен — пропускаем всех без проверок
 if (!$config['enabled']) {
-    return; // Возвращаемся в родительский файл без прерывания
+    return;
 }
 
-// Переменные рабочей логики — читаем из конфига
-$LIMIT        = (int)$config['limit'];        // максимальное кол-во за интервал
-$INTERVAL     = (int)$config['interval'];     // интервал в секундах
-$REDIRECT_URL = (string)$config['redirect_url']; // урл редиректа
-$UNIQUE_IP    = (bool)$config['unique_ip'];   // режим подсчёта
-$TRUST_PROXY  = (bool)$config['trust_proxy']; // доверять прокси
-$ENABLE_LOG   = (bool)$config['enable_log'];  // вести лог
+$LIMIT        = (int)$config['limit'];
+$INTERVAL     = (int)$config['interval'];
+$REDIRECT_URL = (string)$config['redirect_url'];
+$UNIQUE_IP    = (bool)$config['unique_ip'];
+$TRUST_PROXY  = (bool)$config['trust_proxy'];
+$ENABLE_LOG   = (bool)$config['enable_log'];
 
 // =====================================================================
 // ФУНКЦИИ
 // =====================================================================
 
-/**
- * Запись в лог-файл. Пишем только если лог включён.
- */
 function limiterLog(string $text, string $logFile, bool $enabled): void {
     if (!$enabled) return;
     @file_put_contents($logFile, date('Y-m-d H:i:s') . " | {$text}\n", FILE_APPEND | LOCK_EX);
 }
 
-/**
- * Определяем IP посетителя.
- * Если trust_proxy=false — берём REMOTE_ADDR (надёжно, нельзя подделать)
- * Если trust_proxy=true  — проверяем заголовки Cloudflare/прокси
- */
 function getClientIP(bool $trustProxy): string {
     if (!$trustProxy) {
-        // Обычный хостинг — берём прямой IP соединения
         return filter_var($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0', FILTER_VALIDATE_IP) ?: '0.0.0.0';
     }
-    // За Cloudflare или прокси: проверяем заголовки по приоритету
     foreach (['HTTP_CF_CONNECTING_IP', 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR'] as $h) {
         if (!empty($_SERVER[$h])) {
-            // X-Forwarded-For может содержать цепочку IP — берём первый
             $ip = ($h === 'HTTP_X_FORWARDED_FOR') ? trim(explode(',', $_SERVER[$h])[0]) : $_SERVER[$h];
             $v = filter_var($ip, FILTER_VALIDATE_IP);
             if ($v !== false) return $v;
@@ -123,11 +110,6 @@ function getClientIP(bool $trustProxy): string {
     return filter_var($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0', FILTER_VALIDATE_IP) ?: '0.0.0.0';
 }
 
-/**
- * Атомарная запись JSON-файла.
- * Сначала пишем во временный файл, затем переименовываем.
- * Это защищает от повреждения файла при одновременных запросах.
- */
 function atomicWrite(string $file, array $data): bool {
     $tmp = $file . '.tmp.' . getmypid() . '.' . mt_rand();
     $json = json_encode($data, JSON_UNESCAPED_UNICODE);
@@ -140,34 +122,26 @@ function atomicWrite(string $file, array $data): bool {
 // ОСНОВНАЯ ЛОГИКА
 // =====================================================================
 
-// Определяем IP посетителя и текущее время
 $clientIp = getClientIP($TRUST_PROXY);
-$now      = time(); // целое число секунд с 1970 года
+$now      = time();
 
-// Открываем файл 'c+' — чтение+запись, создаёт если нет
 $fp = @fopen($COUNTER_FILE, 'c+');
 if (!$fp) {
-    // Нет прав — пытаемся создать пустой файл и открыть снова
     @file_put_contents($COUNTER_FILE, '{}', LOCK_EX);
     $fp = @fopen($COUNTER_FILE, 'c+');
     if (!$fp) {
-        // Нет прав на запись — ошибка хостинга, нужно дать права на папку
         limiterLog("CRITICAL: cannot open counter file", $LOG_FILE, $ENABLE_LOG);
         http_response_code(503);
         die('Service Temporarily Unavailable');
     }
 }
 
-// БЛОКИРУЕМ файл эксклюзивно.
-// Без этого два одновременных запроса могут прочитать одинаковый счётчик
-// и оба пройдут сверх лимита.
 if (!flock($fp, LOCK_EX)) {
     flock($fp, LOCK_UN); fclose($fp);
     http_response_code(503);
     die('Service Temporarily Unavailable');
 }
 
-// Читаем текущий счётчик
 rewind($fp);
 $json = stream_get_contents($fp);
 $data = null;
@@ -176,26 +150,18 @@ if ($json) {
     if (is_array($decoded)) $data = $decoded;
 }
 
-// Граница скользящего окна: всё что старше этой точки — уже вне интервала
 $windowStart = $now - $INTERVAL;
 
-// Инициализация пустого счётчика
 if ($data === null) {
-    $data = [
-        'hits'       => [], // массив временных меток каждого перехода
-        'ips'        => [], // массив IP => время последнего захода
-        'count'      => 0,  // текущее кол-во в окне
-        'redirected' => 0,  // всего перенаправлено за всё время
-    ];
+    $data = ['hits' => [], 'ips' => [], 'count' => 0, 'redirected' => 0];
 }
 
-// Удаляем старые хиты (старше интервала) — это и есть скользящее окно
+// Скользящее окно: удаляем записи старше интервала
 $data['hits'] = array_values(array_filter(
     $data['hits'] ?? [],
-    fn($t) => $t > $windowStart // оставляем только записи внутри интервала
+    fn($t) => $t > $windowStart
 ));
 
-// Удаляем истёкшие IP (которых не было в текущем интервале)
 foreach (($data['ips'] ?? []) as $ip => $ts) {
     if ($ts <= $windowStart) unset($data['ips'][$ip]);
 }
@@ -203,46 +169,40 @@ foreach (($data['ips'] ?? []) as $ip => $ts) {
 // =====================================================================
 // ПОДСЧЁТ ПОСЕТИТЕЛЯ
 // =====================================================================
-$shouldCount = true; // по умолчанию — считаем
+$shouldCount = true;
 
 if ($UNIQUE_IP) {
-    // РЕЖИМ: УНИКАЛЬНЫЕ IP
-    // Один IP занимает одно место в лимите, сколько бы раз ни зашёл
+    // РЕЖИМ: УНИКАЛЬНЫЕ IP — один IP занимает одно место в лимите
     if (isset($data['ips'][$clientIp])) {
-        $shouldCount = false; // IP уже есть в окне — не считаем повторный заход
+        $shouldCount = false;
     } else {
-        $data['ips'][$clientIp] = $now; // запоминаем IP с текущим временем
-        $data['hits'][] = $now;         // добавляем метку времени хита
+        $data['ips'][$clientIp] = $now;
+        $data['hits'][] = $now;
     }
 } else {
-    // РЕЖИМ: ВСЕ ПЕРЕХОДЫ
-    // Каждый заход считается в лимите, включая повторные
+    // РЕЖИМ: ВСЕ ПЕРЕХОДЫ — каждый заход считается, включая повторные
     $data['hits'][] = $now;
 }
 
-// Текущее кол-во записей в скользящем окне
 $currentCount = count($data['hits']);
 
 // =====================================================================
 // ПРОВЕРКА ЛИМИТА
 // =====================================================================
 if ($shouldCount && $currentCount > $LIMIT) {
-    // Лимит превышен — считаем редирект и отправляем
     $data['redirected'] = ($data['redirected'] ?? 0) + 1;
     atomicWrite($COUNTER_FILE, $data);
     flock($fp, LOCK_UN); fclose($fp);
     limiterLog("REDIRECT | IP={$clientIp} | COUNT={$currentCount} | LIMIT={$LIMIT}", $LOG_FILE, $ENABLE_LOG);
-    while (ob_get_level()) ob_end_clean(); // чистим буфер вывода
-    header("Location: {$REDIRECT_URL}", true, 302); // редирект
+    while (ob_get_level()) ob_end_clean();
+    header("Location: {$REDIRECT_URL}", true, 302);
     exit;
 }
 
-// Лимит не превышен — сохраняем данные и пропускаем
 $data['count'] = $currentCount;
 atomicWrite($COUNTER_FILE, $data);
 flock($fp, LOCK_UN); fclose($fp);
 
-// Пишем в лог кто прошёл
 if ($shouldCount) {
     limiterLog("ALLOW | IP={$clientIp} | COUNT={$currentCount}", $LOG_FILE, $ENABLE_LOG);
 } else {
